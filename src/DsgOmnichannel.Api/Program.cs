@@ -11,8 +11,10 @@ builder.Services.AddApiSecurity();
 
 var app = builder.Build();
 
+await app.UseApiDatabaseBootstrapAsync();
 app.UseApiDeveloperExperience();
 app.UseApiPipeline();
+app.UseApiLifetimeSignals();
 app.MapApiEndpoints();
 
 app.Run();

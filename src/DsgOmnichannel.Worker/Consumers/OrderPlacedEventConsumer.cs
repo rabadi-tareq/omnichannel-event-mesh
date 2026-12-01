@@ -1,6 +1,8 @@
 using DsgOmnichannel.Contracts.Events;
+using DsgOmnichannel.Domain.Entities;
 using DsgOmnichannel.Infrastructure.Persistence;
-using DsgOmnichannel.Worker.Services;
+using DsgOmnichannel.Worker.Exceptions;
+using DsgOmnichannel.Worker.Extensions;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -15,36 +17,27 @@ public class OrderPlacedEventConsumer : IConsumer<OrderPlacedEvent>
 {
     private readonly ApplicationDbContext _dbContext;
     private readonly ILogger<OrderPlacedEventConsumer> _logger;
-    private readonly WorkerSignalRService _signalR;
 
     public OrderPlacedEventConsumer(
         ApplicationDbContext dbContext,
-        ILogger<OrderPlacedEventConsumer> logger,
-        WorkerSignalRService signalR)
+        ILogger<OrderPlacedEventConsumer> logger)
     {
         _dbContext = dbContext;
         _logger = logger;
-        _signalR = signalR;
     }
 
     public async Task Consume(ConsumeContext<OrderPlacedEvent> context)
     {
         var message = context.Message;
-        var displayOrderId = $"{message.Quantity} Count of {message.ProductId}";
+        InvalidEventException.ThrowIfInvalid(message.OrderId, message.StoreId, message.ProductId, message.Quantity);
 
         _logger.LogInformation(
             ">>> [OrderPlacedEventConsumer] Processing OrderPlacedEvent: OrderId={OrderId}, StoreId={StoreId}, ProductId={ProductId}, Quantity={Quantity}",
             message.OrderId, message.StoreId, message.ProductId, message.Quantity);
 
-        await _signalR.NotifyAsync(
-            displayOrderId,
-            ["RabbitMQ", "Worker MassTransit Consumer"],
-            "WorkerReceivedOrder",
-            [
-                "Worker MassTransit Consumer dequeued OrderPlacedEvent from RabbitMQ.",
-                $"Beginning inventory allocation for {message.Quantity} unit(s) of '{message.ProductId}' at store {message.StoreId}."
-            ],
-            context.CancellationToken);
+        _logger.LogInformation(
+            ">>> [OrderPlacedEventConsumer] Order {OrderId} placed by UserId={UserId}, Role={Role}",
+            message.OrderId, context.GetUserId(), context.GetUserRole());
 
         try
         {
@@ -55,6 +48,19 @@ public class OrderPlacedEventConsumer : IConsumer<OrderPlacedEvent>
             if (order == null)
             {
                 _logger.LogWarning(">>> [OrderPlacedEventConsumer] Order not found for OrderId={OrderId}", message.OrderId);
+
+                // Publish the failure so the saga always reaches a terminal state.
+                await context.Publish(
+                    new AllocationFailedEvent(message.OrderId, message.StoreId, message.ProductId, message.Quantity, "Order not found", DateTime.UtcNow))
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            if (order.Status != OrderStatus.Submitted)
+            {
+                _logger.LogWarning(
+                    ">>> [OrderPlacedEventConsumer] Ignoring OrderPlacedEvent for OrderId={OrderId}: status is {Status}, expected {Expected}",
+                    message.OrderId, order.Status, OrderStatus.Submitted);
                 return;
             }
 
@@ -72,46 +78,23 @@ public class OrderPlacedEventConsumer : IConsumer<OrderPlacedEvent>
 
                 _logger.LogWarning(">>> [OrderPlacedEventConsumer] Allocation failed for OrderId={OrderId}. Reason: {Reason}", message.OrderId, reason);
 
-                order.Status = "AllocationFailed";
+                order.Status = OrderStatus.AllocationFailed;
                 await _dbContext.SaveChangesAsync(context.CancellationToken).ConfigureAwait(false);
 
-                await _signalR.NotifyAsync(
-                    displayOrderId,
-                    ["Worker MassTransit Consumer", "EF Core", "SQL Server", "RabbitMQ"],
-                    "InventoryAllocationFailed",
-                    [
-                        $"Inventory check failed — {reason}",
-                        "Order status updated to AllocationFailed in SQL Server via EF Core.",
-                        "AllocationFailedEvent published to RabbitMQ."
-                    ],
-                    context.CancellationToken);
-
                 await context.Publish(
-                    new AllocationFailedEvent(message.OrderId, message.StoreId, message.ProductId, reason, DateTime.UtcNow))
+                    new AllocationFailedEvent(message.OrderId, message.StoreId, message.ProductId, message.Quantity, reason, DateTime.UtcNow))
                     .ConfigureAwait(false);
 
                 return;
             }
 
             storeInventory.Quantity -= message.Quantity;
-            order.Status = "Allocated";
+            order.Status = OrderStatus.Allocated;
             await _dbContext.SaveChangesAsync(context.CancellationToken).ConfigureAwait(false);
 
             _logger.LogInformation(
                 ">>> [OrderPlacedEventConsumer] Inventory allocated successfully. StoreId={StoreId}, ProductId={ProductId}, QuantityAllocated={Quantity}, RemainingQuantity={Remaining}",
                 message.StoreId, message.ProductId, message.Quantity, storeInventory.Quantity);
-
-            await _signalR.NotifyAsync(
-                displayOrderId,
-                ["Worker MassTransit Consumer", "EF Core", "SQL Server", "RabbitMQ"],
-                "InventoryAllocated",
-                [
-                    $"Inventory check passed — {message.Quantity} unit(s) of '{message.ProductId}' available at store {message.StoreId}.",
-                    $"EF Core decremented stock and committed to SQL Server. Remaining stock: {storeInventory.Quantity} unit(s).",
-                    "Order status updated to Allocated.",
-                    "StoreInventoryAllocatedEvent published to RabbitMQ."
-                ],
-                context.CancellationToken);
 
             await context.Publish(
                 new StoreInventoryAllocatedEvent(message.OrderId, message.StoreId, message.ProductId, message.Quantity, DateTime.UtcNow))

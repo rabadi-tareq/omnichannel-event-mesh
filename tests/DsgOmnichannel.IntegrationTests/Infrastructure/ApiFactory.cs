@@ -1,3 +1,6 @@
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
 using DsgOmnichannel.Api.Consumers;
 using DsgOmnichannel.Infrastructure.Persistence;
 using MassTransit;
@@ -26,14 +29,27 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
 
     public string ConnectionString => _sqlContainer.GetConnectionString();
 
+    /// <summary>Creates a client carrying a JWT issued by the Development token endpoint.</summary>
+    public async Task<HttpClient> CreateAuthenticatedClientAsync(string userId = "customer-001")
+    {
+        var client = CreateClient();
+        var response = await client.PostAsJsonAsync("/api/auth/token", new { userId });
+        response.EnsureSuccessStatusCode();
+
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", body.GetProperty("access_token").GetString());
+        return client;
+    }
+
     async Task IAsyncLifetime.InitializeAsync()
     {
         await _sqlContainer.StartAsync();
 
-        // Create the schema using EF Core (no migrations in this project)
+        // Apply the real EF Core migrations so tests run against the production schema
         using var scope = Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        await db.Database.EnsureCreatedAsync();
+        await db.Database.MigrateAsync();
     }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)

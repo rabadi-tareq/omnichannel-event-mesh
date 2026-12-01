@@ -2,7 +2,10 @@ using DsgOmnichannel.Contracts.Events;
 using DsgOmnichannel.Domain.Entities;
 using DsgOmnichannel.IntegrationTests.Infrastructure;
 using DsgOmnichannel.Worker.Consumers;
+using DsgOmnichannel.Worker.Exceptions;
+using DsgOmnichannel.Worker.Extensions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace DsgOmnichannel.IntegrationTests.Failures;
 
@@ -17,39 +20,29 @@ namespace DsgOmnichannel.IntegrationTests.Failures;
 public sealed class PoisonMessageTests(ApiFactory factory)
 {
     [Fact]
-    public async Task OrderPlacedConsumer_WhenDomainExceptionThrown_MessageRoutedToDlqWithoutRetry()
+    public async Task OrderPlacedConsumer_WhenDatabaseUnreachable_RetriesThenFaults()
     {
         // Arrange — consumer harness backed by an unreachable database so the consumer
         // throws SqlException on its first DB call.
         //
-        // The retry policy is configured to handle only TimeoutException, DbUpdateException,
-        // and HttpRequestException. SqlException does not match any Handle<> filter, so the
-        // retry middleware skips all retry attempts and immediately publishes Fault<T> — the
-        // in-process equivalent of routing to the _error (DLQ) queue in production.
+        // SqlException is treated as transient (the database may come back), so the retry
+        // policy retries it (1 initial attempt + 3 retries) before publishing Fault<T> —
+        // the in-process equivalent of routing to the _error queue in production.
         const string unreachableConnection =
             "Server=localhost,19999;Database=FakeDb;User Id=sa;Password=FakePassword123!;" +
             "Connect Timeout=1;TrustServerCertificate=True;";
 
+        var attempts = new ConnectionFailureCounter();
+
         await using var provider = new ServiceCollection()
             .AddDbContext<ApplicationDbContext>(opts =>
-                opts.UseSqlServer(unreachableConnection))
+                opts.UseSqlServer(unreachableConnection).AddInterceptors(attempts))
             .AddLogging()
             .AddMassTransitTestHarness(x =>
             {
                 x.AddConsumer<OrderPlacedEventConsumer>();
 
-                // Mirror the Worker's retry policy so the test exercises the real filter logic.
-                x.AddConfigureEndpointsCallback((_, _, cfg) =>
-                {
-                    cfg.UseMessageRetry(r =>
-                    {
-                        r.Exponential(3, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(2));
-                        r.Handle<TimeoutException>();
-                        r.Handle<DbUpdateException>();
-                        r.Handle<HttpRequestException>();
-                        r.Ignore<ArgumentException>();
-                    });
-                });
+                x.AddConfigureEndpointsCallback((_, _, cfg) => cfg.UseConsumerRetryPolicy());
             })
             .BuildServiceProvider(true);
 
@@ -61,13 +54,81 @@ public sealed class PoisonMessageTests(ApiFactory factory)
         await harness.Bus.Publish(new OrderPlacedEvent(
             Guid.NewGuid(), "STORE-P01", "Poison Test", "PROD-P01", 1, 10m, DateTime.UtcNow));
 
-        // Assert — Fault<OrderPlacedEvent> is published, which is the in-process equivalent
-        // of DLQ routing. The fault appears quickly because SqlException is not in the
-        // Handle<> allow-list and bypasses all retry attempts.
+        // Assert — Fault<OrderPlacedEvent> is published only after the retries run out.
         (await harness.Published.Any<Fault<OrderPlacedEvent>>())
             .Should().BeTrue(
-                "consumer must fault and route the poison message to the DLQ " +
-                "(Fault<OrderPlacedEvent>) when a non-retriable exception is thrown");
+                "the message must fault (and go to the _error queue in production) once the retries are exhausted");
+
+        // Guard against the fault coming from a DI/configuration failure instead of the DB.
+        var fault = (await harness.Published.SelectAsync<Fault<OrderPlacedEvent>>().First()).Context.Message;
+        fault.Exceptions!.Should().ContainSingle()
+            .Which.ExceptionType.Should().Be("Microsoft.Data.SqlClient.SqlException");
+
+        // 1 initial attempt + 3 retries; each attempt fails when opening the connection.
+        attempts.Count.Should().Be(4);
+
+        await harness.Stop();
+    }
+
+    [Fact]
+    public async Task OrderPlacedConsumer_WhenEventIsInvalid_FaultsWithoutRetryAndHealthyMessageStillProcessed()
+    {
+        var poisonAttempts = 0;
+
+        await using var provider = new ServiceCollection()
+            .AddDbContext<ApplicationDbContext>(opts =>
+                opts.UseSqlServer(factory.ConnectionString))
+            .AddLogging()
+            .AddMassTransitTestHarness(x =>
+            {
+                x.AddConsumer<OrderPlacedEventConsumer>();
+
+                x.AddConfigureEndpointsCallback((_, _, cfg) =>
+                {
+                    cfg.UseConsumerRetryPolicy();
+
+                    // Registered after the retry policy, so it runs once per delivery attempt.
+                    cfg.UseInlineFilter(async (ConsumeContext ctx, IPipe<ConsumeContext> next) =>
+                    {
+                        if (ctx.TryGetMessage<OrderPlacedEvent>(out var m) && m.Message.Quantity == 0)
+                            Interlocked.Increment(ref poisonAttempts);
+                        await next.Send(ctx);
+                    });
+                });
+            })
+            .BuildServiceProvider(true);
+
+        var harness = provider.GetRequiredService<ITestHarness>();
+        await harness.Start();
+
+        var healthyOrderId = Guid.NewGuid();
+        const string storeId = "STORE-P03";
+
+        using (var seed = provider.CreateScope())
+        {
+            var db = seed.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            db.Orders.Add(new Order
+            {
+                Id = healthyOrderId, StoreId = storeId, CustomerName = "Healthy",
+                ProductId = "PROD-P03", Quantity = 1, TotalAmount = 20m, Status = OrderStatus.Submitted
+            });
+            db.StoreInventories.Add(new StoreInventory { StoreId = storeId, ProductId = "PROD-P03", Quantity = 5 });
+            await db.SaveChangesAsync();
+        }
+
+        await harness.Bus.Publish(new OrderPlacedEvent(
+            Guid.NewGuid(), storeId, "Poison", "PROD-P03", 0, 0m, DateTime.UtcNow));
+        await harness.Bus.Publish(new OrderPlacedEvent(
+            healthyOrderId, storeId, "Healthy", "PROD-P03", 1, 20m, DateTime.UtcNow));
+
+        (await harness.Published.Any<Fault<OrderPlacedEvent>>()).Should().BeTrue();
+        var fault = (await harness.Published.SelectAsync<Fault<OrderPlacedEvent>>().First()).Context.Message;
+        fault.Exceptions!.Should().ContainSingle()
+            .Which.ExceptionType.Should().Contain(nameof(InvalidEventException));
+        poisonAttempts.Should().Be(1, "an invalid event is poison and must not be retried");
+
+        (await harness.Published.Any<StoreInventoryAllocatedEvent>())
+            .Should().BeTrue("the healthy message behind the poison one must still be processed");
 
         await harness.Stop();
     }
@@ -103,7 +164,7 @@ public sealed class PoisonMessageTests(ApiFactory factory)
             db.Orders.Add(new Order
             {
                 Id = poisonOrderId, StoreId = storeId, CustomerName = "Poison",
-                ProductId = "PROD-PA", Quantity = 1, TotalAmount = 10m, Status = "Submitted"
+                ProductId = "PROD-PA", Quantity = 1, TotalAmount = 10m, Status = OrderStatus.Submitted
             });
             db.StoreInventories.Add(new StoreInventory
             {
@@ -114,7 +175,7 @@ public sealed class PoisonMessageTests(ApiFactory factory)
             db.Orders.Add(new Order
             {
                 Id = healthyOrderId, StoreId = storeId, CustomerName = "Healthy",
-                ProductId = "PROD-PB", Quantity = 1, TotalAmount = 20m, Status = "Submitted"
+                ProductId = "PROD-PB", Quantity = 1, TotalAmount = 20m, Status = OrderStatus.Submitted
             });
             db.StoreInventories.Add(new StoreInventory
             {
@@ -148,4 +209,22 @@ public sealed class PoisonMessageTests(ApiFactory factory)
 
         await harness.Stop();
     }
+}
+
+file sealed class ConnectionFailureCounter : DbConnectionInterceptor
+{
+    private int _count;
+    public int Count => _count;
+
+    public override Task ConnectionFailedAsync(
+        System.Data.Common.DbConnection connection,
+        ConnectionErrorEventData eventData,
+        CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref _count);
+        return Task.CompletedTask;
+    }
+
+    public override void ConnectionFailed(System.Data.Common.DbConnection connection, ConnectionErrorEventData eventData)
+        => Interlocked.Increment(ref _count);
 }

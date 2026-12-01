@@ -1,6 +1,58 @@
-@DsgOmnichannel.Api_HostAddress = http://localhost:5140
+@host = https://localhost:7156
+@orderId = 00000000-0000-0000-0000-000000000000
 
-GET {{DsgOmnichannel.Api_HostAddress}}/weatherforecast/
-Accept: application/json
+### Get a development JWT (Development environment only)
+# @name token
+POST {{host}}/api/auth/token
+Content-Type: application/json
+
+{
+  "userId": "customer-001"
+}
 
 ###
+@jwt = {{token.response.body.$.access_token}}
+
+### Place an order
+POST {{host}}/api/orders
+Authorization: Bearer {{jwt}}
+Content-Type: application/json
+
+{
+  "storeId": "STORE-001",
+  "customerName": "John Doe",
+  "productId": "Men's Shoes",
+  "quantity": 2,
+  "totalAmount": 49.98
+}
+
+### List recent orders (optional ?status=Allocated)
+GET {{host}}/api/orders?status=Allocated
+Authorization: Bearer {{jwt}}
+
+### Get one order
+GET {{host}}/api/orders/{{orderId}}
+Authorization: Bearer {{jwt}}
+
+### Order status history
+GET {{host}}/api/orders/{{orderId}}/history
+Authorization: Bearer {{jwt}}
+
+### Confirm pickup
+POST {{host}}/api/orders/{{orderId}}/pickup
+Authorization: Bearer {{jwt}}
+Content-Type: application/json
+
+{
+  "associateId": "associate-001"
+}
+
+### Cancel an allocated order
+POST {{host}}/api/orders/{{orderId}}/cancel
+Authorization: Bearer {{jwt}}
+
+### List inventory
+GET {{host}}/api/inventory
+
+### Health
+GET {{host}}/health

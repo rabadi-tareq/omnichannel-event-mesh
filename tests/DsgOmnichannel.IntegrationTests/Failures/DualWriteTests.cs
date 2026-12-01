@@ -5,6 +5,7 @@ using DsgOmnichannel.Domain.Entities;
 using DsgOmnichannel.IntegrationTests.Helpers;
 using DsgOmnichannel.IntegrationTests.Infrastructure;
 using DsgOmnichannel.Worker.Consumers;
+using MassTransit.EntityFrameworkCoreIntegration;
 
 namespace DsgOmnichannel.IntegrationTests.Failures;
 
@@ -30,7 +31,7 @@ public sealed class DualWriteTests(ApiFactory factory)
     public async Task PostOrder_CommitsOrderAndOutboxMessageInSingleTransaction()
     {
         // Arrange
-        var client = factory.CreateClient();
+        var client = await factory.CreateAuthenticatedClientAsync("customer-042");
         var payload = new OrderRequestBuilder().Build();
 
         // Act
@@ -48,7 +49,7 @@ public sealed class DualWriteTests(ApiFactory factory)
 
         var savedOrder = await db.Orders.FindAsync(order!.Id);
         savedOrder.Should().NotBeNull();
-        savedOrder!.Status.Should().Be("Submitted");
+        savedOrder!.Status.Should().Be(OrderStatus.Submitted);
 
         // Assert — OutboxMessage row staged atomically in the same transaction.
         // This proves the event is durable even if the broker was unreachable at commit time.
@@ -59,6 +60,13 @@ public sealed class DualWriteTests(ApiFactory factory)
         outboxCount.Should().BeGreaterThan(0,
             "OrderPlacedEvent must be durably staged in dbo.OutboxMessage in the same " +
             "transaction as the Order row — broker downtime must never cause a lost event");
+
+        // Assert — the authenticated caller travels with the message as headers
+        var userHeaderCount = await db.Database
+            .SqlQuery<int>($"SELECT COUNT(*) AS Value FROM OutboxMessage WHERE Headers LIKE '%x-user-id%customer-042%'")
+            .SingleAsync();
+        userHeaderCount.Should().BeGreaterThan(0,
+            "the user id from the JWT must be propagated into the outbox message headers");
     }
 
     // ── 1b: Worker-side publish gap ────────────────────────────────────────────
@@ -66,20 +74,24 @@ public sealed class DualWriteTests(ApiFactory factory)
     [Fact]
     public async Task OrderPlacedConsumer_FollowUpPublish_IsOutboxStaged()
     {
-        // Arrange — consumer harness backed by the same SQL Server Testcontainer.
-        // The production Worker registers UseEntityFrameworkOutbox in
-        // WorkerServiceCollectionExtensions so that context.Publish() inside the consumer
-        // is staged in dbo.OutboxMessage in the same transaction as SaveChangesAsync,
-        // guaranteeing no lost events on worker crash (Gap 3 / Slice 2.1 fix).
-        //
-        // This test verifies the consumer's observable behavior: correct event published
-        // and correct DB state after a successful allocation. The outbox middleware is a
-        // transport-layer concern that is verified by the production registration.
+        // Arrange — consumer harness backed by the same SQL Server Testcontainer, wired with
+        // the same EF Core outbox/inbox registration as the production Worker
+        // (WorkerServiceCollectionExtensions.AddWorkerMessaging). The consumer outbox records
+        // the processed message in dbo.InboxState and stages follow-up publishes in
+        // dbo.OutboxMessage in the same transaction as SaveChangesAsync.
         await using var provider = new ServiceCollection()
             .AddDbContext<ApplicationDbContext>(opts =>
                 opts.UseSqlServer(factory.ConnectionString))
             .AddLogging()
-            .AddMassTransitTestHarness(x => x.AddConsumer<OrderPlacedEventConsumer>())
+            .AddMassTransitTestHarness(x =>
+            {
+                x.AddConsumer<OrderPlacedEventConsumer>();
+
+                x.AddEntityFrameworkOutbox<ApplicationDbContext>(o => o.UseSqlServer());
+
+                x.AddConfigureEndpointsCallback((context, _, cfg) =>
+                    cfg.UseEntityFrameworkOutbox<ApplicationDbContext>(context));
+            })
             .BuildServiceProvider(true);
 
         var harness = provider.GetRequiredService<ITestHarness>();
@@ -98,7 +110,7 @@ public sealed class DualWriteTests(ApiFactory factory)
                 ProductId = "PROD-W01",
                 Quantity = 1,
                 TotalAmount = 25m,
-                Status = "Submitted"
+                Status = OrderStatus.Submitted
             });
             db.StoreInventories.Add(new StoreInventory
             {
@@ -115,21 +127,25 @@ public sealed class DualWriteTests(ApiFactory factory)
         await harness.Consumed.Any<OrderPlacedEvent>();
         await Task.Delay(TimeSpan.FromSeconds(1));
 
-        // Assert — consumer published StoreInventoryAllocatedEvent to the bus.
-        // In production, UseEntityFrameworkOutbox intercepts this publish and stages it
-        // atomically in dbo.OutboxMessage alongside SaveChangesAsync. The BusOutboxDeliveryService
-        // then forwards it to RabbitMQ — ensuring no event is lost if the worker crashes
-        // between the DB commit and the broker publish.
-        (await harness.Published.Any<StoreInventoryAllocatedEvent>())
-            .Should().BeTrue("consumer must publish StoreInventoryAllocatedEvent after a successful allocation");
+        // Assert — with the consumer outbox enabled, the follow-up publish is not sent straight
+        // to the bus: it is staged in dbo.OutboxMessage in the same transaction as the
+        // allocation, then flushed after the consumer commits. The InboxState row for the
+        // consumed message proves this: LastSequenceNumber advances once per staged message
+        // and Delivered is stamped once the staged messages have been flushed.
+        var messageId = (await harness.Consumed.SelectAsync<OrderPlacedEvent>().First()).Context.MessageId;
 
-        // Assert — the DB state is correct: order status reflects successful allocation.
         using (var verify = provider.CreateScope())
         {
             var db = verify.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var order = await db.Orders.FindAsync(orderId);
-            order!.Status.Should().Be("Allocated",
+            order!.Status.Should().Be(OrderStatus.Allocated,
                 "consumer must set Order.Status = Allocated after successful inventory allocation");
+
+            var inbox = await db.Set<InboxState>().SingleAsync(i => i.MessageId == messageId);
+            inbox.LastSequenceNumber.Should().Be(1,
+                "the follow-up StoreInventoryAllocatedEvent must have been staged by the consumer outbox");
+            inbox.Delivered.Should().NotBeNull(
+                "the consumer outbox must flush staged messages and mark the inbox entry delivered");
         }
 
         await harness.Stop();

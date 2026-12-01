@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using DsgOmnichannel.Domain.Entities;
 using DsgOmnichannel.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
@@ -29,8 +30,9 @@ public class InventoryController(ApplicationDbContext dbContext) : ControllerBas
         if (existing is not null)
         {
             existing.Quantity = request.Quantity;
-            await dbContext.SaveChangesAsync(cancellationToken);
-            return Ok(new InventoryItemResponse(existing.Id, existing.StoreId, existing.ProductId, existing.Quantity));
+            return await SaveAsync(
+                () => Ok(new InventoryItemResponse(existing.Id, existing.StoreId, existing.ProductId, existing.Quantity)),
+                cancellationToken);
         }
 
         var item = new StoreInventory
@@ -41,9 +43,9 @@ public class InventoryController(ApplicationDbContext dbContext) : ControllerBas
         };
 
         dbContext.StoreInventories.Add(item);
-        await dbContext.SaveChangesAsync(cancellationToken);
-
-        return Created($"/api/inventory/{item.Id}", new InventoryItemResponse(item.Id, item.StoreId, item.ProductId, item.Quantity));
+        return await SaveAsync(
+            () => Created($"/api/inventory/{item.Id}", new InventoryItemResponse(item.Id, item.StoreId, item.ProductId, item.Quantity)),
+            cancellationToken);
     }
 
     [HttpPatch("{id:guid}/quantity")]
@@ -54,9 +56,9 @@ public class InventoryController(ApplicationDbContext dbContext) : ControllerBas
             return NotFound();
 
         item.Quantity = request.Quantity;
-        await dbContext.SaveChangesAsync(cancellationToken);
-
-        return Ok(new InventoryItemResponse(item.Id, item.StoreId, item.ProductId, item.Quantity));
+        return await SaveAsync(
+            () => Ok(new InventoryItemResponse(item.Id, item.StoreId, item.ProductId, item.Quantity)),
+            cancellationToken);
     }
 
     [HttpDelete("{id:guid}")]
@@ -66,12 +68,29 @@ public class InventoryController(ApplicationDbContext dbContext) : ControllerBas
         if (item is null)
             return NotFound();
 
-        var orders = dbContext.Orders.Where(o => o.ProductId == item.ProductId && o.StoreId == item.StoreId);
-        dbContext.Orders.RemoveRange(orders);
-        dbContext.StoreInventories.Remove(item);
-        await dbContext.SaveChangesAsync(cancellationToken);
+        var hasActiveOrders = await dbContext.Orders.AnyAsync(o =>
+            o.ProductId == item.ProductId && o.StoreId == item.StoreId &&
+            (o.Status == OrderStatus.Submitted || o.Status == OrderStatus.Allocated),
+            cancellationToken);
 
-        return NoContent();
+        if (hasActiveOrders)
+            return Conflict(new { error = $"Cannot delete '{item.ProductId}': active orders still reference it." });
+
+        dbContext.StoreInventories.Remove(item);
+        return await SaveAsync(NoContent, cancellationToken);
+    }
+
+    private async Task<IActionResult> SaveAsync(Func<IActionResult> onSuccess, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return onSuccess();
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(new { error = "The inventory item was modified by another process. Reload and try again." });
+        }
     }
 }
 
@@ -81,10 +100,12 @@ public class UpsertInventoryRequest
 {
     public string StoreId { get; set; } = string.Empty;
     public string ProductId { get; set; } = string.Empty;
+    [Range(0, int.MaxValue)]
     public int Quantity { get; set; }
 }
 
 public class UpdateQuantityRequest
 {
+    [Range(0, int.MaxValue)]
     public int Quantity { get; set; }
 }

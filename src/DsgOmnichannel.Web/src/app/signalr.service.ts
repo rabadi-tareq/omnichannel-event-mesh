@@ -9,6 +9,7 @@ export interface OrderStatusUpdate {
 }
 
 export interface OrderJourneyEvent {
+  orderId: string;
   displayOrderId: string;
   components: string[];
   eventName: string;
@@ -53,11 +54,23 @@ export class SignalRService {
     }, 60_000);
 
     this.registerServerReadyListener(timeoutHandle);
+    this.registerServerShuttingDownListener();
     this.registerOrderStateListener();
     this.registerOrderJourneyListener();
 
-    this.hubConnection.start()
-      .catch(err => console.error('SignalR connection error:', err));
+    this.attemptConnectionWithRetry();
+  }
+
+  private async attemptConnectionWithRetry(): Promise<void> {
+    while (this.connectionState() === 'Initializing') {
+      try {
+        await this.hubConnection.start();
+        return;
+      } catch (err) {
+        console.warn('SignalR: connection attempt failed, retrying in 5s...', err);
+        await new Promise<void>(resolve => setTimeout(resolve, 5000));
+      }
+    }
   }
 
 
@@ -66,6 +79,13 @@ export class SignalRService {
       clearTimeout(timeoutHandle);
       this.connectionState.set('Connected');
       console.log('SignalR: ServerReady received — API is up.');
+    });
+  }
+
+  private registerServerShuttingDownListener(): void {
+    this.hubConnection.on('ServerShuttingDown', () => {
+      this.connectionState.set('Offline');
+      console.warn('SignalR: ServerShuttingDown received — API is going offline.');
     });
   }
 
@@ -84,6 +104,14 @@ export class SignalRService {
 
   public clearJourneyEvents(): void {
     this.orderJourneyEvents.set([]);
+  }
+
+  // Seeds the dashboard with the latest known state before any live update arrives.
+  public seedUpdate(update: OrderStatusUpdate): void {
+    if (this.latestUpdate() === null) {
+      this.latestUpdate.set(update);
+      this.orderStatuses.update(current => ({ ...current, [update.orderId]: update }));
+    }
   }
 }
 

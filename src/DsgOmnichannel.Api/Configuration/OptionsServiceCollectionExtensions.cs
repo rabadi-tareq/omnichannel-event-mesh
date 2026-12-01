@@ -1,5 +1,5 @@
-using DsgOmnichannel.Api.Messaging;
 using DsgOmnichannel.Api.Security;
+using DsgOmnichannel.Infrastructure.Messaging;
 
 namespace DsgOmnichannel.Api.Configuration;
 
@@ -18,24 +18,7 @@ internal static class OptionsServiceCollectionExtensions
             .Validate(options => !string.IsNullOrWhiteSpace(options.SigningKey), "Jwt:SigningKey must not be empty.")
             .ValidateOnStart();
 
-        services
-            .AddOptions<RabbitMqOptions>()
-            .Bind(configuration.GetSection(RabbitMqOptions.SectionName))
-            .PostConfigure(options =>
-            {
-                if (string.IsNullOrWhiteSpace(options.VirtualHost))
-                {
-                    options.VirtualHost = "/";
-                }
-                else if (!options.VirtualHost.StartsWith('/'))
-                {
-                    options.VirtualHost = $"/{options.VirtualHost}";
-                }
-            })
-            .Validate(options => !string.IsNullOrWhiteSpace(options.Host), "RabbitMQ:Host must not be empty.")
-            .Validate(options => !string.IsNullOrWhiteSpace(options.Username), "RabbitMQ:Username must not be empty.")
-            .Validate(options => !string.IsNullOrWhiteSpace(options.Password), "RabbitMQ:Password must not be empty.")
-            .ValidateOnStart();
+        services.AddRabbitMqOptions(configuration);
 
         return services;
     }

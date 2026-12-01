@@ -5,6 +5,70 @@
 
 ---
 
+## Table of Contents
+
+- [1. Business Vision & Scope](#1-business-vision--scope)
+  - [1.1 Vision](#11-vision)
+  - [1.2 Domain Evidence](#12-domain-evidence)
+  - [1.3 In Scope](#13-in-scope)
+  - [1.4 Out of Scope (explicitly, per POC nature)](#14-out-of-scope-explicitly-per-poc-nature)
+- [2. Functional Requirements](#2-functional-requirements)
+  - [FR-1 — Order Submission (`OrdersController`, `api/orders`)](#fr-1--order-submission-orderscontroller-apiorders)
+  - [FR-2 — Diagnostics & Security Probe Surface (`TestController`, `api/Test`)](#fr-2--diagnostics--security-probe-surface-testcontroller-apitest)
+  - [FR-3 — Store Inventory Allocation (`OrderPlacedEventConsumer`, Worker)](#fr-3--store-inventory-allocation-orderplacedeventconsumer-worker)
+  - [FR-4 — Order Status History Projection (`OrderStatusHistoryConsumer`, Worker)](#fr-4--order-status-history-projection-orderstatushistoryconsumer-worker)
+  - [FR-5 — Saga Orchestration (`OrderStateMachine`, Worker)](#fr-5--saga-orchestration-orderstatemachine-worker)
+  - [FR-6 — Real-Time Notification (`OrderStatusNotificationConsumer`, API host)](#fr-6--real-time-notification-orderstatusnotificationconsumer-api-host)
+  - [FR-7 — Connectivity Smoke Test (`PingEventConsumer` / `PingEvent`)](#fr-7--connectivity-smoke-test-pingeventconsumer--pingevent)
+- [3. Non-Functional Requirements (NFRs)](#3-non-functional-requirements-nfrs)
+  - [NFR-1 — Message Resiliency (Exponential Retry)](#nfr-1--message-resiliency-exponential-retry)
+  - [NFR-2 — Poison Message Isolation (Dead Letter)](#nfr-2--poison-message-isolation-dead-letter)
+  - [NFR-3 — Exactly-Once Effective Processing (Idempotency)](#nfr-3--exactly-once-effective-processing-idempotency)
+  - [NFR-4 — Atomicity Between State and Messaging](#nfr-4--atomicity-between-state-and-messaging)
+  - [NFR-5 — Eventual Consistency](#nfr-5--eventual-consistency)
+  - [NFR-6 — Real-Time UI Latency & Rendering](#nfr-6--real-time-ui-latency--rendering)
+  - [NFR-7 — Security](#nfr-7--security)
+  - [NFR-8 — Observability](#nfr-8--observability)
+  - [NFR-9 — Maintainability](#nfr-9--maintainability)
+- [4. Comprehensive Multi-Component Architecture](#4-comprehensive-multi-component-architecture)
+  - [4.1 Runtime Topology](#41-runtime-topology)
+  - [4.2 Component Responsibilities](#42-component-responsibilities)
+  - [4.3 Clean Architecture Dependency Rule](#43-clean-architecture-dependency-rule)
+- [5. Data & Schema Dictionary](#5-data--schema-dictionary)
+  - [5.1 `Orders`](#51-orders)
+  - [5.2 `StoreInventories`](#52-storeinventories)
+  - [5.3 `OrderStatusHistory` (explicitly `ToTable("OrderStatusHistory")`, singular)](#53-orderstatushistory-explicitly-totableorderstatushistory-singular)
+  - [5.4 `dbo.OrderState` (saga instance, `ToTable("OrderState", "dbo")`)](#54-dboorderstate-saga-instance-totableorderstate-dbo)
+  - [5.5 `AuditLogs`](#55-auditlogs)
+  - [5.6 MassTransit Framework Tables](#56-masstransit-framework-tables)
+  - [5.7 Migration History](#57-migration-history)
+- [6. Messaging & Saga Topologies](#6-messaging--saga-topologies)
+  - [6.1 Broker Configuration](#61-broker-configuration)
+  - [6.2 Exchange / Queue Map](#62-exchange--queue-map)
+  - [6.3 `OrderStateMachine` — State Transitions](#63-orderstatemachine--state-transitions)
+  - [6.4 Outbox / Inbox Pattern Placement](#64-outbox--inbox-pattern-placement)
+- [7. Real-Time UI Flow](#7-real-time-ui-flow)
+  - [7.1 Server Side — `OrderStatusNotificationConsumer` → `OrderHub`](#71-server-side--orderstatusnotificationconsumer--orderhub)
+  - [7.2 Client Side — `SignalRService` (zoneless signal mutation)](#72-client-side--signalrservice-zoneless-signal-mutation)
+  - [7.3 Change Detection Without Zone.js](#73-change-detection-without-zonejs)
+  - [7.4 End-to-End Sequence](#74-end-to-end-sequence)
+- [8. Architectural Decision Records (ADRs)](#8-architectural-decision-records-adrs)
+  - [ADR-001 — Transactional Outbox for Atomic Commit of State + Event](#adr-001--transactional-outbox-for-atomic-commit-of-state--event)
+  - [ADR-002 — EF Core Inbox for Consumer Idempotency Instead of Hand-Rolled Deduplication](#adr-002--ef-core-inbox-for-consumer-idempotency-instead-of-hand-rolled-deduplication)
+  - [ADR-003 — Saga State Machine for Long-Running Correlation and Compensation](#adr-003--saga-state-machine-for-long-running-correlation-and-compensation)
+  - [ADR-004 — SignalR Push in Preference to HTTP Polling](#adr-004--signalr-push-in-preference-to-http-polling)
+  - [ADR-005 — Place the Notification Consumer in the API Host, Not the Worker](#adr-005--place-the-notification-consumer-in-the-api-host-not-the-worker)
+  - [ADR-006 — Single Shared `ApplicationDbContext` Across Hosts](#adr-006--single-shared-applicationdbcontext-across-hosts)
+  - [ADR-007 — Self-Contained Event Contracts](#adr-007--self-contained-event-contracts)
+  - [ADR-008 — Selective Exponential Retry with Explicit Non-Transient Exclusion](#adr-008--selective-exponential-retry-with-explicit-non-transient-exclusion)
+  - [ADR-009 — Zoneless Angular with Signals](#adr-009--zoneless-angular-with-signals)
+  - [ADR-010 — SSR Shell with Client-Rendered Real-Time Routes](#adr-010--ssr-shell-with-client-rendered-real-time-routes)
+  - [ADR-011 — Thin Composition Root via Extension Classes](#adr-011--thin-composition-root-via-extension-classes)
+  - [ADR-012 — `BackgroundService` Retained but Message-Driven Workload](#adr-012--backgroundservice-retained-but-message-driven-workload)
+- [Appendix A — Known Gaps & Recommended Follow-Ups](#appendix-a--known-gaps--recommended-follow-ups)
+
+---
+
 ## 1. Business Vision & Scope
 
 ### 1.1 Vision
@@ -124,7 +188,7 @@ See §7.
 ### NFR-1 — Message Resiliency (Exponential Retry)
 Defined in `MessagingExtensions.UseConsumerRetryPolicy()` and applied **globally to every receive endpoint** in the Worker via `x.AddConfigureEndpointsCallback(...)`:
 
-```
+```csharp
 r.Exponential(
 	retryLimit:    3,
 	minInterval:   TimeSpan.FromSeconds(1),
@@ -554,14 +618,16 @@ Failure path replaces the last two steps with `AllocationFailedEvent` → saga `
 
 ## Appendix A — Known Gaps & Recommended Follow-Ups
 
-| # | Gap | Evidence | Recommendation |
-| --- | --- | --- | --- |
-| 1 | `CustomerName` length mismatch (200 vs 100) | `CreateOrderRequest` vs `OnModelCreating` | Align `[StringLength(100)]`. |
-| 2 | Saga never completes | No `Final`/`Finalize()` in `OrderStateMachine` | Add `Completed` state on `StoreInventoryAllocatedEvent` and `.Finalize()`. |
-| 3 | Inventory over-allocation risk | No unique index on `(StoreId, ProductId)`, no concurrency token | Add unique index + `rowversion` optimistic concurrency. |
-| 4 | `PingEvent` namespace mismatch | Declares `DsgOmnichannel.Domain.Events` in the `Contracts` project | Correct to `DsgOmnichannel.Contracts.Events` (breaking topology change). |
-| 5 | Unrestricted SignalR broadcast | `Clients.All` in `OrderStatusNotificationConsumer` | Scope to per-order or per-customer groups. |
-| 6 | `Order.Status` written by two authorities | `OrderPlacedEventConsumer` and `OrderStateMachine` | Make the saga the sole writer of terminal status. |
-| 7 | `AuditLogs` mapped but unused | No writer in the solution | Wire an audit consumer or remove. |
-| 8 | Duplicated broker config style | API uses `IOptions<RabbitMqOptions>`; Worker reads raw keys | Share `RabbitMqOptions` binding. |
-| 9 | Credentials in `appsettings.Development.json` | `sa` password and `guest/guest` in source control | Move to user-secrets. |
+> **Status (gap remediation complete).** Sections 2–7 above describe the original baseline and are partly historical: the `TestController` / `api/Test` surface, `PingEvent`, the `AuditLogs` table and the Worker's SignalR-client path no longer exist. For the current state see `README.md`, `Solution Schema & Contracts.md` and `Resilience-And-Failure-Modes.md`.
+
+| # | Gap | Evidence | Recommendation | Status |
+| --- | --- | --- | --- | --- |
+| 1 | `CustomerName` length mismatch (200 vs 100) | `CreateOrderRequest` vs `OnModelCreating` | Align `[StringLength(100)]`. | ✅ Resolved — request and model are both 100. |
+| 2 | Saga never completes | No `Final`/`Finalize()` in `OrderStateMachine` | Add `Completed` state on `StoreInventoryAllocatedEvent` and `.Finalize()`. | ✅ Resolved — pickup, cancellation completion and allocation failure finalize the saga; `SetCompletedWhenFinalized()` deletes the row. Out-of-order delivery is handled. |
+| 3 | Inventory over-allocation risk | No unique index on `(StoreId, ProductId)`, no concurrency token | Add unique index + `rowversion` optimistic concurrency. | ✅ Resolved — unique index and `rowversion`; conflicts return `409` from the API and are retried in the Worker. |
+| 4 | `PingEvent` namespace mismatch | Declares `DsgOmnichannel.Domain.Events` in the `Contracts` project | Correct to `DsgOmnichannel.Contracts.Events` (breaking topology change). | ✅ Resolved — `PingEvent` and its consumer were removed. |
+| 5 | Unrestricted SignalR broadcast | `Clients.All` in `OrderStatusNotificationConsumer` | Scope to per-order or per-customer groups. | ⏭️ Open (accepted for the POC) — still `Clients.All`; the UI filters by `orderId`. |
+| 6 | `Order.Status` written by two authorities | `OrderPlacedEventConsumer` and `OrderStateMachine` | Make the saga the sole writer of terminal status. | ✅ Resolved differently — the saga no longer writes `Order.Status`; consumers own `Order.Status`, the saga owns `OrderState`. |
+| 7 | `AuditLogs` mapped but unused | No writer in the solution | Wire an audit consumer or remove. | ✅ Resolved — `AuditLog` removed (migration `DropAuditLogs`); `OrderStatusHistory` is the audit trail. |
+| 8 | Duplicated broker config style | API uses `IOptions<RabbitMqOptions>`; Worker reads raw keys | Share `RabbitMqOptions` binding. | ✅ Resolved — shared `RabbitMqOptions` in `DsgOmnichannel.Infrastructure.Messaging`, used by both hosts. |
+| 9 | Credentials in `appsettings.Development.json` | `sa` password and `guest/guest` in source control | Move to user-secrets. | ⏭️ Open (accepted for the POC) — local-development credentials remain in `appsettings.Development.json` and `docker-compose.yml`. |

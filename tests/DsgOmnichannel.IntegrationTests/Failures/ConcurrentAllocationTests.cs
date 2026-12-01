@@ -10,10 +10,8 @@ namespace DsgOmnichannel.IntegrationTests.Failures;
 /// Verifies that two simultaneous orders for the same StoreId/ProductId cannot both
 /// succeed when only one unit of stock exists. Without an optimistic concurrency token
 /// (rowversion) on StoreInventory, both reads see Quantity = 1, both decrement to 0,
-/// and stock goes negative — a known gap (SRS Known Gap #3).
-///
-/// This test will FAIL in its current state (exposing the gap). It becomes a regression
-/// guard once the concurrency token and unique index are added.
+/// and stock goes negative (SRS Known Gap #3). This test is the regression guard for
+/// the concurrency token.
 /// </summary>
 [Collection(IntegrationTestCollection.Name)]
 public sealed class ConcurrentAllocationTests(ApiFactory factory)
@@ -38,12 +36,12 @@ public sealed class ConcurrentAllocationTests(ApiFactory factory)
             seed.Orders.Add(new Order
             {
                 Id = orderAId, StoreId = storeId, CustomerName = "Customer A",
-                ProductId = productId, Quantity = 1, TotalAmount = 50m, Status = "Submitted"
+                ProductId = productId, Quantity = 1, TotalAmount = 50m, Status = OrderStatus.Submitted
             });
             seed.Orders.Add(new Order
             {
                 Id = orderBId, StoreId = storeId, CustomerName = "Customer B",
-                ProductId = productId, Quantity = 1, TotalAmount = 50m, Status = "Submitted"
+                ProductId = productId, Quantity = 1, TotalAmount = 50m, Status = OrderStatus.Submitted
             });
             seed.StoreInventories.Add(new StoreInventory
             {
@@ -69,10 +67,10 @@ public sealed class ConcurrentAllocationTests(ApiFactory factory)
 
         // ── both compute 1 − 1 = 0 and mark orders Allocated ────────────────────
         inventoryA.Quantity -= 1;
-        orderA!.Status = "Allocated";
+        orderA!.Status = OrderStatus.Allocated;
 
         inventoryB.Quantity -= 1;  // stale read — still sees 1
-        orderB!.Status = "Allocated";
+        orderB!.Status = OrderStatus.Allocated;
 
         // ── both commit without conflict (no rowversion = no concurrency check) ──
         // Consumer A commits first; RowVersion on StoreInventory is incremented.
@@ -91,7 +89,7 @@ public sealed class ConcurrentAllocationTests(ApiFactory factory)
             // Simulate what the retry would do: re-read Quantity = 0, fail allocation.
             await using var retryCtx = new ApplicationDbContext(options);
             var retryOrder = await retryCtx.Orders.FindAsync(orderBId);
-            retryOrder!.Status = "AllocationFailed";
+            retryOrder!.Status = OrderStatus.AllocationFailed;
             await retryCtx.SaveChangesAsync();
         }
 
@@ -105,7 +103,7 @@ public sealed class ConcurrentAllocationTests(ApiFactory factory)
             "Consumer A decremented Quantity to 0; Consumer B was rejected by the RowVersion check");
 
         var allocatedCount = await verify.Orders
-            .CountAsync(o => (o.Id == orderAId || o.Id == orderBId) && o.Status == "Allocated");
+            .CountAsync(o => (o.Id == orderAId || o.Id == orderBId) && o.Status == OrderStatus.Allocated);
 
         allocatedCount.Should().Be(1,
             "only one order can be allocated when only one unit of stock exists — " +

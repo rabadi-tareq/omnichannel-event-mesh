@@ -64,9 +64,6 @@ export class OrderJourneyComponent implements OnInit {
   orderError = signal<string>('');
   orderSubmitting = signal<boolean>(false);
 
-  // Tracks placed orders this session: displayOrderId → orderId
-  private placedOrders = signal<Record<string, string>>({});
-
   // Orders that have been allocated and are ready for customer pickup
   readyForPickup = signal<ReadyOrder[]>([]);
   pickupPendingIds = signal<string[]>([]);
@@ -90,27 +87,35 @@ export class OrderJourneyComponent implements OnInit {
   ngOnInit(): void {
     this.signalRService.startConnection();
     this.loadInventory();
+    this.loadReadyForPickup();
+  }
+
+  // Rehydrates the pickup list after a browser refresh.
+  private loadReadyForPickup(): void {
+    this.http.get<OrderResponse[]>('/api/orders?status=Allocated').subscribe({
+      next: orders => this.readyForPickup.set(orders.map(o => ({
+        orderId: o.id,
+        displayOrderId: `${o.quantity} Count of ${o.productId}`
+      }))),
+      error: () => {}
+    });
   }
 
   private handleJourneyEvent(event: OrderJourneyEvent): void {
     if (event.eventName === 'AllocationConfirmed') {
-      const orderId = this.placedOrders()[event.displayOrderId];
-      if (orderId) {
-        this.readyForPickup.update(list => [...list, { orderId, displayOrderId: event.displayOrderId }]);
-      }
+      this.readyForPickup.update(list =>
+        list.some(o => o.orderId === event.orderId)
+          ? list
+          : [...list, { orderId: event.orderId, displayOrderId: event.displayOrderId }]);
       this.loadInventory(); // quantity dropped during allocation — refresh to show it
     } else if (event.eventName === 'InventoryAllocationFailed') {
-      this.placedOrders.update(m => {
-        const copy = { ...m };
-        delete copy[event.displayOrderId];
-        return copy;
-      });
+      this.loadInventory();
     } else if (event.eventName === 'OrderPickedUp') {
-      this.readyForPickup.update(list => list.filter(o => o.displayOrderId !== event.displayOrderId));
+      this.readyForPickup.update(list => list.filter(o => o.orderId !== event.orderId));
       this.loadInventory();
     } else if (event.eventName === 'InventoryRestored') {
-      this.readyForPickup.update(list => list.filter(o => o.displayOrderId !== event.displayOrderId));
-      this.cancelPendingIds.update(ids => ids.filter(id => !this.readyForPickup().find(o => o.displayOrderId === event.displayOrderId && o.orderId === id)));
+      this.readyForPickup.update(list => list.filter(o => o.orderId !== event.orderId));
+      this.cancelPendingIds.update(ids => ids.filter(id => id !== event.orderId));
       this.loadInventory(); // quantity restored — refresh to reflect new stock level
     }
   }
@@ -158,9 +163,10 @@ export class OrderJourneyComponent implements OnInit {
   }
 
   deleteProduct(item: InventoryItem): void {
-    if (!confirm(`Delete '${item.productId}' and all its orders?`)) return;
+    if (!confirm(`Delete '${item.productId}'?`)) return;
     this.inventoryService.delete(item.id).subscribe({
-      next: () => this.loadInventory()
+      next: () => this.loadInventory(),
+      error: err => alert(err?.error?.error ?? 'Failed to delete product.')
     });
   }
 
@@ -177,8 +183,6 @@ export class OrderJourneyComponent implements OnInit {
     this.orderError.set('');
     this.orderSubmitting.set(true);
 
-    const displayOrderId = `${this.orderQuantity()} Count of ${product.productId}`;
-
     this.http.post<OrderResponse>('/api/orders', {
       storeId: 'STORE-001',
       customerName: 'Walk-in Customer',
@@ -186,9 +190,8 @@ export class OrderJourneyComponent implements OnInit {
       quantity: this.orderQuantity(),
       totalAmount: this.orderQuantity() * 10
     }).subscribe({
-      next: (order) => {
+      next: () => {
         this.orderSubmitting.set(false);
-        this.placedOrders.update(m => ({ ...m, [displayOrderId]: order.id }));
         this.orderQuantity.set(1);
       },
       error: () => {

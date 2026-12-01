@@ -14,4 +14,5 @@ public class OrderState : SagaStateMachineInstance
     public string StoreId { get; set; } = string.Empty;
     public string? FailureReason { get; set; }
     public DateTime? FaultedAt { get; set; }
+    public DateTime? AllocatedAt { get; set; }
 }

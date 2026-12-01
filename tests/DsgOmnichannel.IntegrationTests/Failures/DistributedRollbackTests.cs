@@ -60,7 +60,7 @@ public sealed class DistributedRollbackTests(ApiFactory factory)
                 ProductId = productId,
                 Quantity = 2,
                 TotalAmount = 100m,
-                Status = "Submitted"
+                Status = OrderStatus.Submitted
             });
             db.StoreInventories.Add(new StoreInventory
             {
@@ -87,7 +87,7 @@ public sealed class DistributedRollbackTests(ApiFactory factory)
 
             var order = await db.Orders.FindAsync(orderId);
             order.Should().NotBeNull();
-            order!.Status.Should().Be("AllocationFailed",
+            order!.Status.Should().Be(OrderStatus.AllocationFailed,
                 "consumer must set Order.Status = AllocationFailed when inventory is insufficient");
 
             // The saga receives AllocationFailedEvent, calls Finalize(), and the EF Core saga

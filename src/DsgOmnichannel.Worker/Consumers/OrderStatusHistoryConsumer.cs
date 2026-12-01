@@ -9,7 +9,8 @@ public class OrderStatusHistoryConsumer :
     IConsumer<OrderPlacedEvent>,
     IConsumer<StoreInventoryAllocatedEvent>,
     IConsumer<AllocationFailedEvent>,
-    IConsumer<OrderPickedUpEvent>
+    IConsumer<OrderPickedUpEvent>,
+    IConsumer<OrderCancellationCompletedEvent>
 {
     private readonly ApplicationDbContext _dbContext;
 
@@ -24,7 +25,7 @@ public class OrderStatusHistoryConsumer :
         {
             Id = NewId.NextGuid(),
             OrderId = context.Message.OrderId,
-            Status = "Submitted",
+            Status = OrderStatus.Submitted,
             Reason = "Order received via API",
             CreatedAtUtc = DateTime.UtcNow
         });
@@ -38,7 +39,7 @@ public class OrderStatusHistoryConsumer :
         {
             Id = NewId.NextGuid(),
             OrderId = context.Message.OrderId,
-            Status = "Allocated",
+            Status = OrderStatus.Allocated,
             Reason = "Inventory successfully reserved",
             CreatedAtUtc = DateTime.UtcNow
         });
@@ -52,7 +53,7 @@ public class OrderStatusHistoryConsumer :
         {
             Id = NewId.NextGuid(),
             OrderId = context.Message.OrderId,
-            Status = "AllocationFailed",
+            Status = OrderStatus.AllocationFailed,
             Reason = context.Message.Reason,
             CreatedAtUtc = DateTime.UtcNow
         });
@@ -66,8 +67,22 @@ public class OrderStatusHistoryConsumer :
         {
             Id = NewId.NextGuid(),
             OrderId = context.Message.OrderId,
-            Status = "PickedUp",
+            Status = OrderStatus.PickedUp,
             Reason = $"Confirmed by associate {context.Message.AssociateId}",
+            CreatedAtUtc = DateTime.UtcNow
+        });
+
+        await _dbContext.SaveChangesAsync(context.CancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task Consume(ConsumeContext<OrderCancellationCompletedEvent> context)
+    {
+        _dbContext.OrderStatusHistories.Add(new OrderStatusHistory
+        {
+            Id = NewId.NextGuid(),
+            OrderId = context.Message.OrderId,
+            Status = OrderStatus.Cancelled,
+            Reason = $"Order cancelled; stock level restored to {context.Message.RestoredStockLevel}",
             CreatedAtUtc = DateTime.UtcNow
         });
 

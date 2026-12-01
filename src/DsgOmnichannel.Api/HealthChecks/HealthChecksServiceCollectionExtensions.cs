@@ -1,4 +1,4 @@
-using DsgOmnichannel.Api.Messaging;
+using DsgOmnichannel.Infrastructure.Messaging;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;

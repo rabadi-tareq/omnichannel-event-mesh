@@ -21,6 +21,23 @@ export class OrderDashboardComponent implements OnInit {
 
   ngOnInit(): void {
     this.signalRService.startConnection();
+    this.loadLatestOrder();
+  }
+
+  // Shows the most recent order straight away instead of waiting for the next live update.
+  private loadLatestOrder(): void {
+    this.http.get<{ id: string; status: string; createdAt: string }[]>('/api/orders?take=1').subscribe({
+      next: orders => {
+        const latest = orders[0];
+        if (!latest) return;
+        this.signalRService.seedUpdate({
+          orderId: latest.id,
+          status: latest.status === 'Allocated' ? 'ReadyForPickup' : latest.status,
+          timestamp: latest.createdAt
+        });
+      },
+      error: () => {}
+    });
   }
 
   confirmPickup(orderId: string): void {

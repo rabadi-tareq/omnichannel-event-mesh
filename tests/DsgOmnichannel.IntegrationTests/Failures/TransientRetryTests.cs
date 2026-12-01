@@ -2,6 +2,7 @@ using DsgOmnichannel.Contracts.Events;
 using DsgOmnichannel.Domain.Entities;
 using DsgOmnichannel.IntegrationTests.Infrastructure;
 using DsgOmnichannel.Worker.Consumers;
+using DsgOmnichannel.Worker.Extensions;
 using Microsoft.EntityFrameworkCore;
 
 namespace DsgOmnichannel.IntegrationTests.Failures;
@@ -40,19 +41,7 @@ public sealed class TransientRetryTests(ApiFactory factory)
             {
                 x.AddConsumer<OrderPlacedEventConsumer>();
 
-                // Mirror the Worker's retry policy — DbUpdateException is in the Handle<> list,
-                // so the middleware retries up to 3 times before faulting.
-                x.AddConfigureEndpointsCallback((_, _, cfg) =>
-                {
-                    cfg.UseMessageRetry(r =>
-                    {
-                        r.Exponential(3, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(2));
-                        r.Handle<TimeoutException>();
-                        r.Handle<DbUpdateException>();
-                        r.Handle<HttpRequestException>();
-                        r.Ignore<ArgumentException>();
-                    });
-                });
+                x.AddConfigureEndpointsCallback((_, _, cfg) => cfg.UseConsumerRetryPolicy());
             })
             .BuildServiceProvider(true);
 
@@ -85,7 +74,7 @@ public sealed class TransientRetryTests(ApiFactory factory)
                 ProductId = productId,
                 Quantity = 1,
                 TotalAmount = 50m,
-                Status = "Submitted"
+                Status = OrderStatus.Submitted
             });
             seedDb.StoreInventories.Add(new StoreInventory
             {

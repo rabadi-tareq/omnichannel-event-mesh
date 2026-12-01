@@ -1,4 +1,5 @@
 using DsgOmnichannel.Api.Consumers;
+using DsgOmnichannel.Infrastructure.Messaging;
 using DsgOmnichannel.Infrastructure.Persistence;
 using MassTransit;
 using Microsoft.Extensions.Options;

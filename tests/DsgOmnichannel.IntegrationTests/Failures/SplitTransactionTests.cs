@@ -61,7 +61,7 @@ public sealed class SplitTransactionTests(ApiFactory factory)
             db.Orders.Add(new Order
             {
                 Id = orderId, StoreId = storeId, CustomerName = "Split Tx Test",
-                ProductId = productId, Quantity = 1, TotalAmount = 50m, Status = "Submitted"
+                ProductId = productId, Quantity = 1, TotalAmount = 50m, Status = OrderStatus.Submitted
             });
             db.StoreInventories.Add(new StoreInventory
             {
@@ -88,7 +88,7 @@ public sealed class SplitTransactionTests(ApiFactory factory)
             var order = await db.Orders.FindAsync(orderId);
             var sagaState = await db.OrderStates.FindAsync(orderId);
 
-            order!.Status.Should().Be("AllocationFailed",
+            order!.Status.Should().Be(OrderStatus.AllocationFailed,
                 "consumer (Transaction A) must be the sole authority writing Order.Status");
 
             sagaState.Should().BeNull(

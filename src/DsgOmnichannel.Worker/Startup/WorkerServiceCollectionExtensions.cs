@@ -1,11 +1,12 @@
+using DsgOmnichannel.Infrastructure.Messaging;
 using DsgOmnichannel.Infrastructure.Persistence;
 using DsgOmnichannel.Infrastructure.Persistence.Sagas;
 using DsgOmnichannel.Worker.Consumers;
 using DsgOmnichannel.Worker.Extensions;
 using DsgOmnichannel.Worker.Sagas;
-using DsgOmnichannel.Worker.Services;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace DsgOmnichannel.Worker.Startup;
 
@@ -40,6 +41,8 @@ internal static class WorkerServiceCollectionExtensions
     /// </summary>
     internal static IServiceCollection AddWorkerMessaging(this IServiceCollection services, IConfiguration configuration)
     {
+        services.AddRabbitMqOptions(configuration);
+
         services.AddMassTransit(x =>
         {
             // Register consumers
@@ -70,22 +73,17 @@ internal static class WorkerServiceCollectionExtensions
 
             x.UsingRabbitMq((context, cfg) =>
             {
-                var rabbitHost = configuration["RabbitMQ:Host"] ?? "localhost";
-                var rabbitUser = configuration["RabbitMQ:Username"] ?? "guest";
-                var rabbitPass = configuration["RabbitMQ:Password"] ?? "guest";
+                var rabbitMq = context.GetRequiredService<IOptions<RabbitMqOptions>>().Value;
 
-                cfg.Host(rabbitHost, "/", h =>
+                cfg.Host(rabbitMq.Host, rabbitMq.VirtualHost, h =>
                 {
-                    h.Username(rabbitUser);
-                    h.Password(rabbitPass);
+                    h.Username(rabbitMq.Username);
+                    h.Password(rabbitMq.Password);
                 });
 
                 cfg.ConfigureEndpoints(context);
             });
         });
-
-        services.AddSingleton<WorkerSignalRService>();
-        services.AddHostedService(sp => sp.GetRequiredService<WorkerSignalRService>());
 
         return services;
     }

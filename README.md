@@ -1,127 +1,208 @@
 # DSG Omnichannel Engine
 
-An enterprise-grade, comprehensive multi-component demonstration of a high-throughput "Buy Online, Pick Up In-Store" (BOPIS) order pipeline. This system processes digital orders placed on the web channel and asynchronously reconciles them against physical store-level inventory without blocking the customer's checkout request. Crucially, the implementation explicitly accounts for common failures inherent to event-driven architectures. A dedicated integration test suite (`DsgOmnichannel.IntegrationTests`) is included to actively validate these fault-tolerant design choices, ensuring resilience against issues like dual-writes, message redeliveries, and distributed transaction rollbacks.
+A proof-of-concept "Buy Online, Pick Up In-Store" (BOPIS) order pipeline. A customer places an order on the web channel; the API accepts it immediately, and a background Worker asynchronously allocates store-level inventory. Every step is an event on a message bus, and the UI follows each order's journey in real time.
 
-<div align="center">
+The POC is deliberately small, but it explicitly handles the failure modes that event-driven systems run into: dual writes, redelivered messages, partial failures, out-of-order events and concurrent stock updates. A Docker-based integration suite (`DsgOmnichannel.IntegrationTests`) exercises each of them.
 
 ```mermaid
-%%{init: {
-  'sequence': {
-    'actorMargin': 180,
-    'messageMargin': 60,
-    'boxMargin': 20
-  },
-  'themeVariables': {
-    'actorBkg': '#2563eb',
-    'actorTextColor': '#ffffff',
-    'actorBorder': '#1d4ed8',
-    'actorFontSize': '36px',
-    'actorFontWeight': 'bold',
-    'messageFontSize': '26px',
-    'messageTextColor': '#ffffff'
-  }
-}}%%
 sequenceDiagram
-    autonumber
-    actor User as 💻 Web Dashboard
-    participant API as ⚡ Edge API
-    participant DB as 🗄️ SQL Server
-    participant MQ as 📦 RabbitMQ
-    participant Worker as ⚙️ Worker Service
+	autonumber
+	actor User as Web UI (Angular)
+	participant API as Edge API
+	participant DB as SQL Server
+	participant MQ as RabbitMQ
+	participant Worker as Worker
 
-    User->>API: HTTP POST /api/orders
-    activate API
-    API->>DB: Atomic Write<br/>(Order + Outbox)
-    DB-->>API: Transaction Committed
-    API-->>User: 201 Created<br/>(Order Submitted)
-    deactivate API
+	User->>API: POST /api/orders (JWT)
+	API->>DB: One transaction: Order + OutboxMessage
+	API-->>User: 201 Created (Submitted)
+	API->>MQ: Outbox relay publishes OrderPlacedEvent
 
-    API->>MQ: Relays Outbox<br/>(OrderPlacedEvent)
+	par Consumers of OrderPlacedEvent
+		MQ->>Worker: OrderPlacedEventConsumer (allocate stock)
+		MQ->>Worker: OrderStateMachine saga (Processing)
+		MQ->>Worker: OrderStatusHistoryConsumer (history row)
+		MQ->>API: OrderStatusNotificationConsumer
+	end
 
-    par Event Distribution & Ingestion
-        MQ->>Worker: Consume OrderPlacedEvent
-        MQ->>API: Consume OrderPlacedEvent<br/>(SignalR Push)
-    end
+	Worker->>DB: One transaction: Order=Allocated, stock -N, Inbox + Outbox rows
+	Worker->>MQ: StoreInventoryAllocatedEvent
 
-    activate Worker
-    Worker->>DB: Idempotency Check &<br/>Mutate Stock (InboxState)
-    DB-->>Worker: State Committed
-    Worker->>MQ: Publish Event<br/>(StoreInventoryAllocated)
-    deactivate Worker
+	par Consumers of StoreInventoryAllocatedEvent
+		MQ->>Worker: OrderStateMachine saga (Allocated)
+		MQ->>Worker: OrderStatusHistoryConsumer (history row)
+		MQ->>API: OrderStatusNotificationConsumer
+	end
+	API-->>User: SignalR ReceiveOrderUpdate (ReadyForPickup)
 
-    MQ->>API: Consume Event<br/>(StoreInventoryAllocated)
-    activate API
-    API-->>User: Push WebSocket Update<br/>(ReadyForPickup)
-    deactivate API
+	User->>API: POST /api/orders/{id}/pickup (JWT)
+	API->>MQ: Outbox relay publishes OrderPickedUpEvent
+
+	par Consumers of OrderPickedUpEvent
+		MQ->>Worker: OrderPickedUpConsumer (Order=PickedUp)
+		MQ->>Worker: OrderStateMachine saga (finalized, row deleted)
+		MQ->>Worker: OrderStatusHistoryConsumer (history row)
+		MQ->>API: OrderStatusNotificationConsumer
+	end
+	API-->>User: SignalR ReceiveOrderUpdate (PickedUp)
 ```
 
-</div>
+This shows the happy path. Insufficient stock, cancellation, retries and out-of-order events are covered in [Order Lifecycle](#order-lifecycle) and the resilience table below.
 
-## 🏗️ Architecture & High-Level Scope
+## Architecture
 
-Built on a Clean Architecture foundation, the solution evaluates distributed systems resilience, transactional integrity, security context propagation, and real-time reactive UI updates. It is designed as a cohesive, multi-component tool composed of cooperating runtime modules:
+Clean Architecture with separate host layers that share one domain model and one `ApplicationDbContext`.
 
-*   **Edge API (`DsgOmnichannel.Api`):** Command and notification host validating inbound HTTP traffic, emitting events via a transactional outbox, and hosting the real-time SignalR hub.
-*   **Orchestration Worker (`DsgOmnichannel.Worker`):** Background fulfillment host managing business rules (inventory allocation), history projections, and long-running Saga state machines.
-*   **Web Dashboard (`DsgOmnichannel.Web`):** Zoneless Angular 22 presentation layer utilizing Signals for reactive, real-time order journey tracking.
-*   **Shared Infrastructure:** SQL Server 2022 for persistence (domain, outbox, inbox, and saga state) and RabbitMQ for message brokering and dead-lettering.
+| Project | Role |
+| :--- | :--- |
+| `DsgOmnichannel.Api` | REST controllers, JWT authentication, transactional outbox for publishing, SignalR hub (`/hubs/order`) and the consumer that turns bus events into UI notifications. |
+| `DsgOmnichannel.Worker` | Background host: inventory allocation, pickup and cancellation handling, the order status history projection, and the `OrderStateMachine` saga. Uses the EF Core inbox/outbox. |
+| `DsgOmnichannel.Web` | Angular 22 UI (zoneless, signals, functional HTTP interceptor). See `src/DsgOmnichannel.Web/README.md`. |
+| `DsgOmnichannel.Contracts` | Immutable, self-contained event records. Each event carries everything a consumer needs, so consumers never call back to the API. |
+| `DsgOmnichannel.Domain` | Plain domain entities (`Order`, `StoreInventory`, `OrderStatusHistory`) and the `OrderStatus` constants. |
+| `DsgOmnichannel.Infrastructure` | `ApplicationDbContext`, EF Core migrations, saga state and the shared RabbitMQ options. |
 
-## 🚀 Tech Stack
+Only the API applies migrations (in Development, at startup). The Worker never does.
 
-*   **Backend:** C# / .NET 10, ASP.NET Core Web API, Background Worker Service
-*   **Data & ORM:** Entity Framework Core 10, SQL Server 2022
-*   **Messaging:** MassTransit, RabbitMQ (Outbox/Inbox patterns, Saga Orchestration)
-*   **Real-Time:** SignalR
-*   **Frontend:** Angular 22 (Zoneless, Signals)
-*   **Testing:** xUnit, `WebApplicationFactory`, Testcontainers (`DsgOmnichannel.IntegrationTests`)
+## Tech Stack
 
-## 🛡️ Event-Driven Resilience & Failure Modes Handled
+*   **Backend:** C# / .NET 10, ASP.NET Core, Worker Service
+*   **Data:** Entity Framework Core 10, SQL Server 2022
+*   **Messaging:** MassTransit 8.5.x over RabbitMQ (outbox, inbox, saga). MassTransit 8.x is the last free, open-source line, so no licence key is needed. Version 9 and later require a commercial licence.
+*   **Real time:** SignalR
+*   **Frontend:** Angular 22
+*   **Testing:** xUnit, FluentAssertions, `WebApplicationFactory`, Testcontainers (SQL Server)
 
-Distributed event-driven systems introduce distinct failure modes that traditional monolithic applications do not face. This implementation explicitly addresses and protects against the following scenarios:
+## Order Lifecycle
 
-| Failure Mode | The Risk | Built-In Mitigation / Pattern |
+### Status (`Order.Status`)
+
+```mermaid
+stateDiagram-v2
+	[*] --> Submitted: POST /api/orders
+	Submitted --> Allocated: stock available
+	Submitted --> AllocationFailed: stock missing or insufficient
+	Allocated --> PickedUp: POST .../pickup
+	Allocated --> Cancelled: POST .../cancel (stock restored)
+	AllocationFailed --> [*]
+	PickedUp --> [*]
+	Cancelled --> [*]
+```
+
+The Worker's consumers own `Order.Status` after the initial `Submitted`. The saga only tracks its own `OrderState` row and never writes the order.
+
+### Saga (`OrderStateMachine`)
+
+`Processing` and `Allocated` are normal states, `Failed` is used only for out-of-order delivery (see below), and `Finalized` deletes the saga row. There is no `Faulted` state.
+
+*   `OrderPlaced` → `Processing`
+*   `Processing` + `StoreInventoryAllocated` → `Allocated`
+*   `Processing` + `AllocationFailed` → finalized
+*   `Allocated` + `OrderPickedUp` or `OrderCancellationCompleted` → finalized
+
+### Events
+
+| Event | Published by | Consumed by |
 | :--- | :--- | :--- |
-| **Dual-Write / Lost Events (API Side)** | If the `Order` row commits but the broker publish fails (e.g., RabbitMQ down), the `OrderPlacedEvent` is silently lost — no allocation ever happens. | **EF Core Transactional Outbox** (`AddEntityFrameworkOutbox` + `UseBusOutbox`): `POST /api/orders` writes `Order` and `OutboxMessage` in one DB transaction. The sweeper delivers later. |
-| **Dual-Write / Lost Events (Worker Side)** | Consumer sets `Order.Status = Allocated` and calls `SaveChangesAsync`, then crashes before `Publish()` reaches the broker — `StoreInventoryAllocatedEvent` is lost. | **EF Core Consumer Outbox** (`UseEntityFrameworkOutbox`): intercepts `context.Publish()` inside the consumer and stages it atomically inside the same `SaveChangesAsync` transaction. |
-| **Duplicate Message Processing / Non-Idempotency** | Broker redelivers the same `OrderPlacedEvent` (e.g., after a consumer ack loss or transient fault). Without deduplication, inventory is decremented twice. | **MassTransit EF Core Inbox Pattern** (`UseEntityFrameworkOutbox` on the receive endpoint): records each `MessageId` in `InboxState`; redeliveries with the same `MessageId` are silently skipped before the consumer body executes. |
-| **Distributed Rollback / Compensating Transaction** | When stock is insufficient, the consumer may set `Order.Status = AllocationFailed` but leave a stale `OrderState` row in `dbo.OrderState` — a half-committed, never-terminal saga. | **MassTransit Saga Compensating Flow** + **`SetCompletedWhenFinalized()`**: consumer publishes `AllocationFailedEvent`; saga transitions to `Faulted` and calls `Finalize()`, causing the EF Core saga repository to DELETE the `OrderState` row. |
-| **Split-Transaction / Dual Authority on `Order.Status`** | Pre-fix, the saga's `ThenAsync` opened a second `DbContext` scope to write `Order.Status`, racing with the consumer's own write — two transactions owning the same field, risking overwrites or inconsistency. | **Single-Authority Separation**: consumer exclusively owns `Order.Status` (Transaction A); saga exclusively owns `OrderState` finalization (Transaction B). No cross-authority writes. |
-| **Transient Dependency Failure / Retry Exhaustion** | A transient SQL Server blip causes `DbUpdateException` during `SaveChangesAsync`. Without a retry policy the message is immediately faulted and routed to DLQ — a recoverable failure becomes permanent. | **Exponential Backoff Retry** (`UseMessageRetry` with `Exponential(3, 1s, 5s, 2s)`) filtering `DbUpdateException`, `TimeoutException`, `HttpRequestException`. Faulted attempt rolls back cleanly; retry attempt re-reads and commits. |
-| **Poison Message / Immediate DLQ Routing** | An unrecoverable message (e.g., unreachable DB → `SqlException`) sits in the retry loop consuming all retry slots and blocking healthy messages behind it in the same queue. | **Selective Retry Allow-list** (`r.Handle<T>()` whitelist + `r.Ignore<ArgumentException>()`): `SqlException` is not in the `Handle<>` list, so the middleware skips all retries and immediately publishes `Fault<OrderPlacedEvent>` (DLQ equivalent). |
-| **Queue Starvation by Domain-Failure Messages** | A domain-failure message (e.g., stock = 0 → `AllocationFailed`) could slow processing if it blocks healthy messages that follow it in the same queue. | **Graceful Consumer Return Path**: consumer handles the `AllocationFailed` case by setting `Order.Status` and returning normally (no exception thrown). MassTransit acks and moves to the next message immediately. |
-| **Never-Terminal Saga Leak (Happy Path)** | A fully completed `OrderPickedUp` flow leaves the `OrderState` row in `dbo.OrderState` indefinitely, causing unbounded table growth. | **`SetCompletedWhenFinalized()`** on the `OrderStateMachine`: when the saga reaches the `Finalized` terminal state, the EF Core saga repository issues a `DELETE` for the `OrderState` row. |
-| **Never-Terminal Saga Leak (Failure Path)** | An `AllocationFailed` terminal event leaves an orphaned `OrderState` row, accumulating indefinitely even though the order is dead. | **`Finalize()` on the `AllocationFailed` transition** + **`SetCompletedWhenFinalized()`**: same deletion mechanism as the happy path, applied to the failure terminal state. |
-| **Concurrent Inventory Over-Allocation (Race Condition)** | Two consumers read `StoreInventory.Quantity = 1` simultaneously, both decrement to 0, both mark their orders `Allocated` — one unit of stock fulfills two orders (negative inventory). | **EF Core Optimistic Concurrency Token (`rowversion`)** on `StoreInventory`: the second `SaveChangesAsync` fails with `DbUpdateConcurrencyException` because the `WHERE RowVersion = <original>` clause matches no row. Retry re-reads `Quantity = 0` and routes to `AllocationFailed`. |
+| `OrderPlacedEvent` | API (bus outbox) | Worker `OrderPlacedEventConsumer`, Worker saga, Worker `OrderStatusHistoryConsumer`, API `OrderStatusNotificationConsumer` |
+| `StoreInventoryAllocatedEvent` | Worker `OrderPlacedEventConsumer` | Worker saga, `OrderStatusHistoryConsumer`, API notification consumer |
+| `AllocationFailedEvent` | Worker `OrderPlacedEventConsumer` | Worker saga, `OrderStatusHistoryConsumer`, API notification consumer |
+| `OrderPickedUpEvent` | API (bus outbox) | Worker `OrderPickedUpConsumer`, Worker saga, `OrderStatusHistoryConsumer`, API notification consumer |
+| `OrderCancelledEvent` | API (bus outbox) | Worker `OrderCancelledEventConsumer`, API notification consumer |
+| `OrderCancellationCompletedEvent` | Worker `OrderCancelledEventConsumer` | Worker saga, `OrderStatusHistoryConsumer`, API notification consumer |
 
-## 🧠 Core Design Patterns
+### Real-time messages (SignalR hub `/hubs/order`)
 
-*   **Transactional Outbox & Inbox:** Ensures atomic commits between domain state and published events, avoiding dual-write issues. Global idempotent receive filters protect against duplicate message delivery.
-*   **Saga Orchestration:** The `OrderStateMachine` coordinates long-running, multi-step asynchronous workflows and compensating transactions.
-*   **Optimistic Concurrency Control:** System uses EF Core `rowversion` tokens to prevent race conditions during high-concurrency inventory deductions.
-*   **Event-Driven Audit Logging:** Decoupled `OrderStatusHistory` projections capture append-only lifecycle events.
-*   **Real-Time Reactive UI:** End-to-end web socket streams push order updates directly to Angular Signals for zero-polling UI updates.
+*   `ReceiveOrderJourneyEvent`: a journey step with `orderId`, `displayOrderId`, `components`, `eventName`, `messages` and `timestamp`. Event names include `OrderReceived`, `OrderPersisted`, `MessageDelivered`, `InventoryAllocated`, `AllocationConfirmed`, `InventoryAllocationFailed`, `OrderPickedUp`, `OrderCancellationRequested`, `CancellationEventDelivered` and `InventoryRestored`.
+*   `ReceiveOrderUpdate`: `{ orderId, status, timestamp }`. An allocated order is sent as `ReadyForPickup`.
 
-## 🧪 Integration Testing
+### REST API
 
-The `DsgOmnichannel.IntegrationTests` project contains an extensive end-to-end integration test suite. Using `Testcontainers`, the suite provisions ephemeral SQL Server and RabbitMQ instances to thoroughly validate dual-write protection, saga rollbacks, idempotency guards, and concurrency limits without relying on local machine state.
+| Endpoint | Purpose |
+| :--- | :--- |
+| `POST /api/auth/token` | Development only. Issues a JWT for the demo. |
+| `POST /api/orders` | Place an order (returns `201` with a `Location` header). |
+| `GET /api/orders`, `GET /api/orders/{id}`, `GET /api/orders/{id}/history` | Read orders (`?status=` and `?take=` filters) and the status history. |
+| `POST /api/orders/{id}/pickup`, `POST /api/orders/{id}/cancel` | Pick up or cancel an allocated order (`409` otherwise). |
+| `GET/POST/PATCH/DELETE /api/inventory` | Manage store inventory. A product with active orders cannot be deleted (`409`). |
+| `GET /health` | SQL Server and RabbitMQ health. |
 
-## 🛠️ Running Locally
+### Security (POC level)
+
+*   The order endpoints require a JWT bearer token. In Development, `POST /api/auth/token` issues one, and the Angular HTTP interceptor fetches and attaches it automatically.
+*   The caller's id and role are copied into the `x-user-id` and `x-user-role` message headers when the API publishes an event. The Worker logs them, so the user context travels with the message.
+*   The inventory endpoints are not authenticated, and there is no real identity provider or role model. This is a demo of the mechanism, not a production design.
+
+## Event-Driven Resilience & Failure Modes
+
+| Failure mode | Risk | Mitigation in this repo |
+| :--- | :--- | :--- |
+| **Dual write (API)** | The `Order` row commits but the broker publish fails, so `OrderPlacedEvent` is lost and nothing is ever allocated. | **EF Core transactional bus outbox** (`AddEntityFrameworkOutbox` + `UseBusOutbox`): the order and the `OutboxMessage` commit in one transaction. The relay delivers when the broker is back. |
+| **Dual write (Worker)** | The consumer saves `Allocated`, then crashes before its follow-up publish. | **EF Core consumer outbox** (`UseEntityFrameworkOutbox` on each receive endpoint): `context.Publish()` inside a consumer is staged in the same `SaveChangesAsync` transaction. |
+| **Duplicate delivery** | The broker redelivers a message, so stock is decremented twice. | **Inbox** (same `UseEntityFrameworkOutbox` filter): each `MessageId` is recorded in `InboxState`, and redeliveries are skipped before the consumer body runs. Consumers contain no hand-written duplicate checks. |
+| **Single owner of `Order.Status`** | Two writers to one field can overwrite each other. | The consumers own `Order.Status`. The saga only owns `OrderState`, and it does not open its own `DbContext` to touch orders. |
+| **Insufficient stock (compensation)** | An order that cannot be fulfilled leaves a half-finished saga. | The consumer sets `AllocationFailed` and publishes `AllocationFailedEvent`, then returns normally (no exception, so no retry or error queue). The saga finalizes and its row is deleted. |
+| **Order cancellation (compensation)** | A cancelled order must give its stock back exactly once. | `OrderCancelledEventConsumer` restores stock, sets `Cancelled` and publishes `OrderCancellationCompletedEvent`, which finalizes the saga. Cancelling an order that is not `Allocated` is ignored, so a duplicate cancel restores stock once. |
+| **Consumer state guards** | Late or duplicate business events (for example a pickup for an order that was cancelled) corrupt the order. | Each consumer checks the current `Order.Status` and ignores events that do not apply. |
+| **Out-of-order events** | The Worker's result event can reach the saga before `OrderPlaced`. | The saga starts on `StoreInventoryAllocated` or `AllocationFailed` too. A failed order waits in `Failed` and a late `OrderPlaced` finalizes it. If the order row is missing, the consumer publishes `AllocationFailed("Order not found")` so the saga always ends. |
+| **Saga leak** | Finished orders leave `OrderState` rows behind forever. | `SetCompletedWhenFinalized()`: every terminal path (pickup, cancellation completed, allocation failed) deletes the row. |
+| **Transient failure** | A SQL or network blip permanently fails a message. | **Retry** (`UseConsumerRetryPolicy`): exponential backoff, 3 retries, about 1s to 5s, for `TimeoutException`, `SqlException`, `DbUpdateException`, `DbUpdateConcurrencyException` and `HttpRequestException`. A message that still fails after the retries goes to the `<queue>_error` queue. |
+| **Poison message** | A malformed event keeps retrying and wastes the retry budget. | Consumers validate the event first (`InvalidEventException`, an `ArgumentException`). `ArgumentException` is ignored by the retry policy, so the message goes straight to the `_error` queue and healthy messages keep flowing. |
+| **Concurrent over-allocation** | Two consumers read the last unit of stock at the same time. | **Optimistic concurrency** (`rowversion` on `StoreInventory`): the second save fails with `DbUpdateConcurrencyException` and is retried, which re-reads stock and routes to `AllocationFailed`. A unique index on `(StoreId, ProductId)` also prevents duplicate inventory rows. |
+
+## Other Design Notes
+
+*   **Order status history:** `OrderStatusHistoryConsumer` projects the events into an append-only `OrderStatusHistory` table, read via `GET /api/orders/{id}/history`.
+*   **Self-contained events:** events carry the store, order, product and quantity, so consumers do not query the primary database just to understand an event.
+*   **Display order id:** the UI shows orders as `{Quantity} Count of {ProductId}` (for example "8 Count of Men's Shoes"), with the timestamp as a separate field.
+
+## Integration Testing
+
+`tests/DsgOmnichannel.IntegrationTests` has 24 tests covering the failure modes above, authentication and the read endpoints.
+
+*   **Testcontainers provides SQL Server only.** The tests apply the real EF Core migrations to a throwaway SQL Server container.
+*   **RabbitMQ is replaced by the MassTransit in-memory test harness.** The tests do not start a broker. They therefore do not cover RabbitMQ itself.
+*   **Docker must be running.**
+
+```bash
+dotnet test tests/DsgOmnichannel.IntegrationTests
+```
+
+## Running Locally
 
 ### Prerequisites
+
 *   .NET 10 SDK
-*   Node.js v24.18.0 & npm (for Angular Web UI)
-*   Docker Desktop (for local SQL Server and RabbitMQ instances)
+*   Node.js v24.18.0 and npm
+*   Docker Desktop
 
 ### Steps
 
-1.  **Start Infrastructure:**
-    Ensure your local Docker environment is running, then spin up the backing services using Docker Compose:
-    ```bash
-    docker-compose up -d
-    ```
-2.  **Run the API:**
-    Navigate to `src/DsgOmnichannel.Api` and run the project (starts on `https://localhost:7156`). The Swagger UI will be available for submitting mock orders.
-3.  **Run the Worker:**
-    Navigate to `src/DsgOmnichannel.Worker` and start the host to process the queue.
-4.  **Run the Web UI:**
-    Navigate to the `DsgOmnichannel.Web` directory and start the Angular development server.
+1.  **Start SQL Server and RabbitMQ:**
+	```bash
+	docker-compose up -d
+	```
+2.  **Run the API.** In Development it applies the EF Core migrations and seeds `STORE-001` inventory (Men's Shoes, Women's Shoes, Running Socks) if the table is empty:
+	```bash
+	dotnet run --project src/DsgOmnichannel.Api --launch-profile https
+	```
+3.  **Run the Worker** in a second terminal:
+	```bash
+	dotnet run --project src/DsgOmnichannel.Worker
+	```
+4.  **Run the Web UI** in a third terminal:
+	```bash
+	cd src/DsgOmnichannel.Web
+	npm install
+	npm start
+	```
+
+| What | URL |
+| :--- | :--- |
+| API | https://localhost:7156 (also http://localhost:5140) |
+| Swagger UI | https://localhost:7156/swagger |
+| Health check | https://localhost:7156/health |
+| Angular UI | http://localhost:4200 (proxies `/api` and `/hubs` to the API) |
+| RabbitMQ management | http://localhost:15672 (guest / guest) |
+
+`src/DsgOmnichannel.Api/DsgOmnichannel.Api.http` has ready-made requests, including fetching a development token. To reset the database, run `docker-compose down -v` and start again.

@@ -49,6 +49,11 @@
   gap: 0.4rem;
 }
 
+.badge-offline {
+  background-color: #fef7e0;
+  color: #b06000;
+}
+
 .spinner {
   display: inline-block;
   width: 0.75rem;

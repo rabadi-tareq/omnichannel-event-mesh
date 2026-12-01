@@ -7,7 +7,7 @@
 ## 2. System Architecture & Infrastructure Principles
 * **Architecture Pattern**: Clean Architecture with strict separation between host layers (`Api`, `Worker`), shared domain contracts, core domain logic, and persistence infrastructure[cite: 1, 2].
 * **Shared Database Context**: Always reuse `ApplicationDbContext` from `DsgOmnichannel.Infrastructure` across all host applications (`Api` and `Worker`)[cite: 2]. Never create separate DbContext definitions for worker processing[cite: 2].
-* **Messaging & Resilience**: Use MassTransit over RabbitMQ[cite: 2]. Leverage the EF Core Transactional Outbox pattern on the publishing side (`Api`) and the EF Core Inbox pattern on the consuming side (`Worker`) for consumer idempotency (`.UseEntityFrameworkCoreModel()` & `.UseConsumerOutbox()`)[cite: 1, 2].
+* **Messaging & Resilience**: Use MassTransit over RabbitMQ[cite: 2]. Leverage the EF Core Transactional Outbox pattern on the publishing side (`Api`) and the EF Core Inbox pattern on the consuming side (`Worker`) for consumer idempotency (`UseBusOutbox()` on the Api bus; `UseEntityFrameworkOutbox<ApplicationDbContext>()` on the Worker receive endpoints, which provides both the consumer outbox and the `InboxState` deduplication; MassTransit 8.x)[cite: 1, 2].
 * **Self-Contained Event Contracts**: Events in `DsgOmnichannel.Contracts` represent immutable domain facts[cite: 1, 2]. Events MUST contain all data required for downstream execution (e.g., `OrderPlacedEvent` MUST include `StoreId`, `OrderId`, product details, and quantity directly)[cite: 2]. Consumers must not query back to the primary database host solely to look up basic event context[cite: 2].
 
 ## 3. Tech Stack & Environment Baseline

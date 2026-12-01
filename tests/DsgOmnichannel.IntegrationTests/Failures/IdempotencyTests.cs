@@ -54,7 +54,7 @@ public sealed class IdempotencyTests(ApiFactory factory)
         using (var seed = provider.CreateScope())
         {
             var db = seed.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-            await db.Database.EnsureCreatedAsync();
+            await db.Database.MigrateAsync();
             db.Orders.Add(new Order
             {
                 Id = orderId,
@@ -63,7 +63,7 @@ public sealed class IdempotencyTests(ApiFactory factory)
                 ProductId = productId,
                 Quantity = 1,
                 TotalAmount = 50m,
-                Status = "Submitted"
+                Status = OrderStatus.Submitted
             });
             db.StoreInventories.Add(new StoreInventory
             {

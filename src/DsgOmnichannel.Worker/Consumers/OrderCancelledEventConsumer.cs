@@ -1,6 +1,8 @@
 using DsgOmnichannel.Contracts.Events;
+using DsgOmnichannel.Domain.Entities;
 using DsgOmnichannel.Infrastructure.Persistence;
-using DsgOmnichannel.Worker.Services;
+using DsgOmnichannel.Worker.Exceptions;
+using DsgOmnichannel.Worker.Extensions;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -14,36 +16,23 @@ public class OrderCancelledEventConsumer : IConsumer<OrderCancelledEvent>
 {
     private readonly ApplicationDbContext _dbContext;
     private readonly ILogger<OrderCancelledEventConsumer> _logger;
-    private readonly WorkerSignalRService _signalR;
 
     public OrderCancelledEventConsumer(
         ApplicationDbContext dbContext,
-        ILogger<OrderCancelledEventConsumer> logger,
-        WorkerSignalRService signalR)
+        ILogger<OrderCancelledEventConsumer> logger)
     {
         _dbContext = dbContext;
         _logger = logger;
-        _signalR = signalR;
     }
 
     public async Task Consume(ConsumeContext<OrderCancelledEvent> context)
     {
         var message = context.Message;
-        var displayOrderId = $"{message.Quantity} Count of {message.ProductId}";
+        InvalidEventException.ThrowIfInvalid(message.OrderId, message.StoreId, message.ProductId, message.Quantity);
 
         _logger.LogInformation(
-            ">>> [OrderCancelledEventConsumer] Processing cancellation: OrderId={OrderId}, ProductId={ProductId}, Quantity={Quantity}",
-            message.OrderId, message.ProductId, message.Quantity);
-
-        await _signalR.NotifyAsync(
-            displayOrderId,
-            ["RabbitMQ", "Worker MassTransit Consumer"],
-            "CancellationReceivedByWorker",
-            [
-                "Worker MassTransit Consumer dequeued OrderCancelledEvent from RabbitMQ.",
-                $"Preparing to restore {message.Quantity} unit(s) of '{message.ProductId}' to stock at store {message.StoreId}."
-            ],
-            context.CancellationToken);
+            ">>> [OrderCancelledEventConsumer] Processing cancellation: OrderId={OrderId}, ProductId={ProductId}, Quantity={Quantity}, UserId={UserId}",
+            message.OrderId, message.ProductId, message.Quantity, context.GetUserId());
 
         try
         {
@@ -54,6 +43,14 @@ public class OrderCancelledEventConsumer : IConsumer<OrderCancelledEvent>
             if (order is null)
             {
                 _logger.LogWarning(">>> [OrderCancelledEventConsumer] Order not found: OrderId={OrderId}", message.OrderId);
+                return;
+            }
+
+            if (order.Status != OrderStatus.Allocated)
+            {
+                _logger.LogWarning(
+                    ">>> [OrderCancelledEventConsumer] Ignoring cancellation for OrderId={OrderId}: status is {Status}, expected {Expected}",
+                    message.OrderId, order.Status, OrderStatus.Allocated);
                 return;
             }
 
@@ -69,23 +66,18 @@ public class OrderCancelledEventConsumer : IConsumer<OrderCancelledEvent>
                     ">>> [OrderCancelledEventConsumer] Inventory record not found for ProductId={ProductId}, StoreId={StoreId}",
                     message.ProductId, message.StoreId);
 
-                await _signalR.NotifyAsync(
-                    displayOrderId,
-                    ["Worker MassTransit Consumer", "EF Core", "SQL Server"],
-                    "CancellationWarning",
-                    [
-                        $"Inventory record for '{message.ProductId}' at store {message.StoreId} not found — stock could not be restored.",
-                        "Order status updated to Cancelled."
-                    ],
-                    context.CancellationToken);
-
-                order.Status = "Cancelled";
+                order.Status = OrderStatus.Cancelled;
                 await _dbContext.SaveChangesAsync(context.CancellationToken).ConfigureAwait(false);
+
+                // No inventory row exists, so no stock was restored; the level is reported as 0.
+                await context.Publish(new OrderCancellationCompletedEvent(
+                    message.OrderId, message.StoreId, message.ProductId, message.Quantity, 0, DateTime.UtcNow))
+                    .ConfigureAwait(false);
                 return;
             }
 
             storeInventory.Quantity += message.Quantity;
-            order.Status = "Cancelled";
+            order.Status = OrderStatus.Cancelled;
 
             await _dbContext.SaveChangesAsync(context.CancellationToken).ConfigureAwait(false);
 
@@ -93,16 +85,9 @@ public class OrderCancelledEventConsumer : IConsumer<OrderCancelledEvent>
                 ">>> [OrderCancelledEventConsumer] Stock restored. ProductId={ProductId}, RestoredQty={Qty}, NewTotal={Total}",
                 message.ProductId, message.Quantity, storeInventory.Quantity);
 
-            await _signalR.NotifyAsync(
-                displayOrderId,
-                ["Worker MassTransit Consumer", "EF Core", "SQL Server"],
-                "InventoryRestored",
-                [
-                    $"{message.Quantity} unit(s) of '{message.ProductId}' returned to stock at store {message.StoreId}.",
-                    $"New stock level: {storeInventory.Quantity} unit(s).",
-                    "Order status updated to Cancelled in SQL Server via EF Core."
-                ],
-                context.CancellationToken);
+            await context.Publish(new OrderCancellationCompletedEvent(
+                message.OrderId, message.StoreId, message.ProductId, message.Quantity, storeInventory.Quantity, DateTime.UtcNow))
+                .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
